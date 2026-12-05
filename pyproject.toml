@@ -1,7 +1,7 @@
 [project]
 name = "agent-harness-day1"
-version = "0.1.0"
-description = "Minimal local-first agent harness learning project"
+version = "0.2.0"
+description = "Local-first agent harness with an execution lifecycle and a Claude model adapter"
 requires-python = ">=3.10"
 dependencies = []
 

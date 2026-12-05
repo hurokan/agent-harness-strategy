@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from src.agent_harness import (
+    SUPPORTED_JSON_SCHEMA_KEYWORDS,
     AgentHarness,
     HarnessError,
     InvalidTransition,
@@ -13,8 +14,11 @@ from src.agent_harness import (
     Tool,
     ToolArgumentsInvalid,
     ToolCall,
+    ToolCallLimitExceeded,
     ToolNotAllowed,
     ToolRegistry,
+    assert_supported_schema,
+    validate_json_schema,
 )
 
 
@@ -502,6 +506,334 @@ class RunLifecycleTests(unittest.TestCase):
             )
 
         self.assertNotIn("run_context", vars(harness))
+
+
+class Day3PolicyTests(unittest.TestCase):
+    def test_unauthorized_call_rejects_the_whole_batch(self):
+        executed: list[str] = []
+
+        def read_handler(record_id):
+            executed.append(record_id)
+            return {"record_id": record_id}
+
+        def write_handler(record_id):
+            executed.append("write")
+            return {"written": record_id}
+
+        registry = ToolRegistry()
+        registry.register(Tool(
+            "read_record",
+            "Read.",
+            read_handler,
+            required_arguments={"record_id"},
+            risk="read",
+        ))
+        registry.register(Tool(
+            "write_record",
+            "Write.",
+            write_handler,
+            required_arguments={"record_id"},
+            risk="read",
+        ))
+        harness = AgentHarness(
+            SequenceModel([
+                ModelResult(tool_calls=(
+                    ToolCall("read_record", {"record_id": "R-1"}, "call-read"),
+                    ToolCall("write_record", {"record_id": "R-1"}, "call-write"),
+                ))
+            ]),
+            registry,
+            {"read_record"},
+            max_steps=2,
+        )
+        with self.assertRaises(ToolNotAllowed):
+            harness.run("Read and write")
+        self.assertEqual(executed, [])
+
+    def test_invalid_schema_argument_is_rejected_before_the_handler(self):
+        executed = {"count": 0}
+
+        def handler(record_id):
+            executed["count"] += 1
+            return {"record_id": record_id}
+
+        registry = ToolRegistry()
+        registry.register(Tool(
+            "read_record",
+            "Read.",
+            handler,
+            required_arguments={"record_id"},
+            risk="read",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "record_id": {"type": "string", "minLength": 1},
+                },
+                "required": ["record_id"],
+                "additionalProperties": False,
+            },
+        ))
+        harness = AgentHarness(
+            SequenceModel([
+                ModelResult(tool_call=ToolCall("read_record", {"record_id": ""}))
+            ]),
+            registry,
+            {"read_record"},
+            max_steps=2,
+        )
+        with self.assertRaises(ToolArgumentsInvalid):
+            harness.run("Read a record")
+        self.assertEqual(executed["count"], 0)
+
+    def test_unknown_argument_is_rejected(self):
+        executed = {"count": 0}
+
+        def handler(record_id):
+            executed["count"] += 1
+            return {"record_id": record_id}
+
+        registry = ToolRegistry()
+        registry.register(Tool(
+            "read_record",
+            "Read.",
+            handler,
+            required_arguments={"record_id"},
+            risk="read",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "record_id": {"type": "string", "minLength": 1},
+                },
+                "required": ["record_id"],
+                "additionalProperties": False,
+            },
+        ))
+        harness = AgentHarness(
+            SequenceModel([
+                ModelResult(tool_call=ToolCall(
+                    "read_record",
+                    {"record_id": "R-1", "admin": True},
+                ))
+            ]),
+            registry,
+            {"read_record"},
+            max_steps=2,
+        )
+        with self.assertRaises(ToolArgumentsInvalid):
+            harness.run("Read a record")
+        self.assertEqual(executed["count"], 0)
+
+    def test_payment_lookup_returns_the_synthetic_fixture(self):
+        from src.demo import ALLOWED_TOOLS, build_registry
+
+        class CaptureModel:
+            def __init__(self):
+                self.turn = 0
+                self.observation = None
+
+            def complete(self, messages, available_tools):
+                self.turn += 1
+                if self.turn == 1:
+                    return ModelResult(tool_call=ToolCall(
+                        "get_payment_status",
+                        {"payment_reference": "PAY-10025"},
+                        "pay-1",
+                    ))
+                self.observation = next(
+                    message["content"]
+                    for message in reversed(messages)
+                    if message["role"] == "tool"
+                )
+                return ModelResult(final_text=(
+                    "Payment PAY-10025 is SETTLED in the synthetic fixture. "
+                    "No real bank or payment system was contacted."
+                ))
+
+        model = CaptureModel()
+        result = AgentHarness(
+            model,
+            build_registry(),
+            ALLOWED_TOOLS,
+            max_steps=3,
+        ).run("Retrieve payment status for PAY-10025")
+
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("SETTLED", model.observation)
+        self.assertIn("PAY-10025", model.observation)
+        self.assertIn("SYNTHETIC_FIXTURE", model.observation)
+        self.assertIn("untrusted data", model.observation)
+        self.assertIn("No real bank", result["final_text"])
+
+    def test_batch_tool_results_keep_their_call_ids(self):
+        seen: dict[str, list[str]] = {}
+
+        class CaptureModel:
+            def __init__(self):
+                self.turn = 0
+
+            def complete(self, messages, available_tools):
+                self.turn += 1
+                if self.turn == 1:
+                    return ModelResult(tool_calls=(
+                        ToolCall("read_record", {"record_id": "R-1"}, "id-a"),
+                        ToolCall("read_record", {"record_id": "R-2"}, "id-b"),
+                    ))
+                seen["ids"] = [
+                    message["call_id"]
+                    for message in messages
+                    if message["role"] == "tool"
+                ]
+                seen["records"] = [
+                    message["content"]
+                    for message in messages
+                    if message["role"] == "tool"
+                ]
+                return ModelResult(final_text="Both records were read.")
+
+        result = AgentHarness(
+            CaptureModel(),
+            build_registry(),
+            {"read_record"},
+            max_steps=3,
+        ).run("Read two records")
+
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["tool_calls"], 2)
+        self.assertEqual(result["model_turns"], 2)
+        self.assertEqual(seen["ids"], ["id-a", "id-b"])
+        self.assertIn("R-1", seen["records"][0])
+        self.assertIn("R-2", seen["records"][1])
+        edges = _edges(result["state_history"])
+        batch_edge = ("tool_succeeded", "tool_running")
+        next_model_turn = ("tool_succeeded", "waiting_for_model")
+        self.assertLess(edges.index(batch_edge), edges.index(next_model_turn))
+        self.assertEqual(
+            [
+                entry.get("note")
+                for entry in result["state_history"]
+                if entry["to"] == "tool_running"
+            ],
+            [None, "next tool in the same model turn"],
+        )
+
+    def test_oversized_batch_executes_no_handlers(self):
+        executed: list[str] = []
+
+        def handler(record_id):
+            executed.append(record_id)
+            return {"record_id": record_id}
+
+        registry = ToolRegistry()
+        registry.register(Tool(
+            "read_record",
+            "Read.",
+            handler,
+            required_arguments={"record_id"},
+            risk="read",
+        ))
+        calls = tuple(
+            ToolCall("read_record", {"record_id": f"R-{index}"}, f"id-{index}")
+            for index in range(2)
+        )
+        harness = AgentHarness(
+            SequenceModel([ModelResult(tool_calls=calls)]),
+            registry,
+            {"read_record"},
+            max_steps=2,
+            max_tool_calls_per_turn=1,
+            max_tool_calls_per_run=4,
+        )
+        with self.assertRaises(ToolCallLimitExceeded):
+            harness.run("Read too many records")
+        self.assertEqual(executed, [])
+
+        per_run = AgentHarness(
+            SequenceModel([ModelResult(tool_calls=calls)]),
+            registry,
+            {"read_record"},
+            max_steps=2,
+            max_tool_calls_per_turn=4,
+            max_tool_calls_per_run=1,
+        )
+        with self.assertRaises(ToolCallLimitExceeded):
+            per_run.run("Read too many records for the run")
+        self.assertEqual(executed, [])
+
+    def test_duplicate_call_id_executes_no_handlers(self):
+        executed: list[str] = []
+
+        def handler(record_id):
+            executed.append(record_id)
+            return {"record_id": record_id}
+
+        registry = ToolRegistry()
+        registry.register(Tool(
+            "read_record",
+            "Read.",
+            handler,
+            required_arguments={"record_id"},
+            risk="read",
+        ))
+        harness = AgentHarness(
+            SequenceModel([
+                ModelResult(tool_calls=(
+                    ToolCall("read_record", {"record_id": "R-1"}, "same-id"),
+                    ToolCall("read_record", {"record_id": "R-2"}, "same-id"),
+                ))
+            ]),
+            registry,
+            {"read_record"},
+            max_steps=2,
+        )
+        with self.assertRaises(HarnessError):
+            harness.run("Read two records with one id")
+        self.assertEqual(executed, [])
+
+    def test_supported_schema_subset_rejects_unenforced_keywords(self):
+        validate_json_schema(
+            {"type": "string", "minLength": 1, "enum": ["A"], "description": "id"},
+            "A",
+        )
+        self.assertNotIn("pattern", SUPPORTED_JSON_SCHEMA_KEYWORDS["string"])
+        self.assertNotIn("minimum", SUPPORTED_JSON_SCHEMA_KEYWORDS["integer"])
+        with self.assertRaises(ToolArgumentsInvalid) as caught:
+            assert_supported_schema({
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^A",
+            })
+        self.assertIn("Unsupported schema keyword", str(caught.exception))
+        with self.assertRaises(ToolArgumentsInvalid):
+            assert_supported_schema({"type": "array", "items": {"type": "string"}})
+
+        executed = {"count": 0}
+
+        def handler(record_id):
+            executed["count"] += 1
+            return {"record_id": record_id}
+
+        registry = ToolRegistry()
+        with self.assertRaises(ToolArgumentsInvalid):
+            registry.register(Tool(
+                "read_record",
+                "Read.",
+                handler,
+                required_arguments={"record_id"},
+                risk="read",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "record_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "pattern": "^R",
+                        },
+                    },
+                    "required": ["record_id"],
+                    "additionalProperties": False,
+                },
+            ))
+        self.assertEqual(executed["count"], 0)
 
 
 if __name__ == "__main__":
