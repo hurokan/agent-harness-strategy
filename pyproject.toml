@@ -1,0 +1,9 @@
+[project]
+name = "agent-harness-day1"
+version = "0.1.0"
+description = "Minimal local-first agent harness learning project"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

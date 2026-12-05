@@ -1,0 +1,14 @@
+services:
+  demo:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/agent-harness-day1:latest
+    command: ["python", "-m", "src.demo"]
+
+  tests:
+    image: localhost/agent-harness-day1:latest
+    command: ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]
+    depends_on:
+      - demo
+    profiles: ["test"]
