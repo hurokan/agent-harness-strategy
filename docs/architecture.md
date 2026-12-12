@@ -107,3 +107,10 @@ sandboxing, production backoff, and deployment hardening.
 The Claude adapter retries only when `ANTHROPIC_MAX_RETRIES` is greater than zero,
 and only for a timeout or a transient HTTP status. The wait doubles from the
 configured backoff and stops at the configured cap. It is not a production client.
+
+## Day 5
+
+The invoice investigation graph lives beside this harness. LangGraph orders
+the steps. LangChain builds the analysis prompt. The harness still authorizes
+any tool the model proposes. Fixture services, not the model, decide bank
+status. See `docs/day5-architecture.md`.

@@ -2,6 +2,17 @@
 
 A minimal, local-first Python agent harness. Day 1 established the control plane. Day 2 adds an explicit execution lifecycle and isolates each run.
 
+Day 5 adds an offline invoice investigation on top of this harness. The graph, the prompt adapter, and the tracer are documented in `docs/day5-architecture.md`. The original demo and harness tests are unchanged.
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[day5]"
+.\.venv\Scripts\python.exe -m src.demo_investigation
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+`day5` needs Python 3.11 or newer because LangGraph and Langfuse declare that floor. The harness modules themselves stay on the stdlib. Leave `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` empty to skip Langfuse.
+
 Day 1 still provides:
 - an explicit model interface
 - a bounded execution loop
